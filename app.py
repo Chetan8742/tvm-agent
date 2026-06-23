@@ -427,7 +427,12 @@ TOOLS = [
 
 @st.cache_resource
 def get_gemini_client():
-    api_key = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+    if not api_key:
+        try:
+            api_key = st.secrets["GEMINI_API_KEY"]
+        except Exception:
+            api_key = ""
     if not api_key:
         return None
     return genai.Client(api_key=api_key)
