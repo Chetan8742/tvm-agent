@@ -19,8 +19,7 @@ import math
 import os
 
 import streamlit as st
-from google import genai
-from google.genai import types
+import google.generativeai as genai
 
 from tvm_tools import (
     solve_pv, solve_fv, solve_pmt, solve_n,
@@ -425,32 +424,44 @@ TOOLS = [
 
 # ── Gemini client ─────────────────────────────────────────────────────────────
 
-@st.cache_resource
-def get_gemini_client():
+def _get_api_key():
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
         try:
             api_key = st.secrets["GEMINI_API_KEY"]
         except Exception:
             api_key = ""
-    if not api_key:
-        return None
-    return genai.Client(api_key=api_key)
+    return api_key
+
+def get_gemini_client():
+    return bool(_get_api_key())
+
+
+def _call_function(name, args):
+    fn = TOOL_FN_MAP.get(name)
+    if not fn:
+        return {"error": f"Unknown tool: {name}"}
+    try:
+        return fn(**args)
+    except Exception as e:
+        return {"error": str(e)}
 
 
 def run_agent(query: str, history: list) -> tuple[str, list]:
-    """Run the TVM agent with Gemini function calling. Returns (final_text, tool_calls_log)."""
-    client = get_gemini_client()
-    if not client:
+    """Run the TVM agent with Gemini function calling."""
+    api_key = _get_api_key()
+    if not api_key:
         return "❌ GEMINI_API_KEY not set.", []
 
-    config = types.GenerateContentConfig(
-        tools=GEMINI_TOOLS,
+    genai.configure(api_key=api_key)
+    model = genai.GenerativeModel(
+        model_name=MODEL,
         system_instruction=SYSTEM_PROMPT,
+        tools=GEMINI_TOOLS,
     )
-    chat = client.chats.create(model=MODEL, config=config)
+    chat = model.start_chat()
 
-    # Replay history into chat context
+    # Replay history
     for msg in history:
         if msg["role"] == "user" and isinstance(msg["content"], str):
             chat.send_message(msg["content"])
@@ -460,8 +471,11 @@ def run_agent(query: str, history: list) -> tuple[str, list]:
     response = chat.send_message(query)
 
     for _ in range(max_iter):
-        parts = response.candidates[0].content.parts
-        fn_calls = [p.function_call for p in parts if p.function_call]
+        # Check for function calls
+        fn_calls = []
+        for part in response.parts:
+            if part.function_call.name:
+                fn_calls.append(part.function_call)
         if not fn_calls:
             break
 
@@ -469,11 +483,15 @@ def run_agent(query: str, history: list) -> tuple[str, list]:
         for fc in fn_calls:
             name = fc.name
             args = dict(fc.args)
-            fn = TOOL_FN_MAP.get(name)
-            result = fn(**args) if fn else {"error": f"Unknown tool: {name}"}
+            result = _call_function(name, args)
             tool_log.append({"tool": name, "inputs": args, "result": result})
             result_parts.append(
-                types.Part.from_function_response(name=name, response=result)
+                genai.protos.Part(
+                    function_response=genai.protos.FunctionResponse(
+                        name=name,
+                        response={"result": json.dumps(result)},
+                    )
+                )
             )
         response = chat.send_message(result_parts)
 
