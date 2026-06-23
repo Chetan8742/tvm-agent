@@ -14,15 +14,13 @@ Features:
   - Equation of value problems
 """
 
-import asyncio
 import json
 import math
 import os
-import re
-import time
 
-import anthropic
 import streamlit as st
+from google import genai
+from google.genai import types
 
 from tvm_tools import (
     solve_pv, solve_fv, solve_pmt, solve_n,
@@ -269,6 +267,43 @@ st.markdown("""
 
 # ── Tool registry ─────────────────────────────────────────────────────────────
 
+TOOL_FN_MAP = {
+    "solve_pv": solve_pv,
+    "solve_fv": solve_fv,
+    "solve_pmt": solve_pmt,
+    "solve_n": solve_n,
+    "convert_interest_rate": convert_interest_rate,
+    "amortization_schedule": amortization_schedule,
+    "outstanding_balance": outstanding_balance,
+    "interest_paid_between": interest_paid_between,
+}
+
+GEMINI_TOOLS = [
+    solve_pv, solve_fv, solve_pmt, solve_n,
+    convert_interest_rate,
+    amortization_schedule, outstanding_balance, interest_paid_between,
+]
+
+SYSTEM_PROMPT = """\
+You are an expert financial mathematics engine for actuarial students preparing for SOA Exam FM.
+
+You have access to precise Python tools for all TVM calculations. ALWAYS use them — never compute by hand.
+
+Core rules:
+1. Interest rates: ALWAYS pass as decimals (0.08 for 8%). If user says "8%", convert to 0.08 before tool calls.
+2. Use SOA FM notation in explanations: PV, FV, PMT, a(n,i), v=1/(1+i), delta, i^(m), d^(m).
+3. Format monetary results clearly. Show formulas used.
+4. For equation of value problems: identify the comparison date, move all cash flows to it, then solve.
+5. Force of interest delta = ln(1+i). Use convert_interest_rate with to_type=delta.
+6. For multi-part questions, call tools in sequence and synthesize the final answer.
+7. If the query involves nominal rates (e.g. 12% compounded monthly), first convert to effective before TVM calcs.
+8. Always state units (years, months) and compounding basis in your answer.
+Be precise, concise, and pedagogically clear for an actuarial exam context.
+"""
+
+MODEL = "gemini-2.5-flash"
+
+# ── Legacy TOOLS list kept for reference only (not used by Gemini agent) ──────
 TOOLS = [
     {
         "name": "solve_pv",
@@ -388,111 +423,57 @@ TOOLS = [
     },
 ]
 
-TOOL_FN_MAP = {
-    "solve_pv": solve_pv,
-    "solve_fv": solve_fv,
-    "solve_pmt": solve_pmt,
-    "solve_n": solve_n,
-    "convert_interest_rate": convert_interest_rate,
-    "amortization_schedule": amortization_schedule,
-    "outstanding_balance": outstanding_balance,
-    "interest_paid_between": interest_paid_between,
-}
-
-SYSTEM_PROMPT = """\
-You are an expert financial mathematics engine for actuarial students preparing for SOA Exam FM.
-
-You have access to precise Python tools for all TVM calculations. ALWAYS use them — never compute by hand.
-
-Core rules:
-1. Interest rates: ALWAYS pass as decimals (0.08 for 8%). If user says "8%", convert to 0.08 before tool calls.
-2. Use SOA FM notation in explanations: PV, FV, PMT, a(n,i), ä(n,i), v=1/(1+i), δ, i^(m), d^(m).
-3. Format monetary results clearly. Show formulas used.
-4. For equation of value problems: identify the comparison date, move all cash flows to it, then solve.
-5. Force of interest δ = ln(1+i). Use convert_interest_rate with to_type="delta".
-6. For multi-part questions, call tools in sequence and synthesize the final answer.
-7. If the query involves nominal rates (e.g. "12% compounded monthly"), first convert to effective before TVM calcs.
-8. Always state units (years, months) and compounding basis in your answer.
-
-When showing rate conversions, always show:
-- The formula used
-- The intermediate effective annual rate
-- The final converted rate as both decimal and percentage
-
-Be precise, concise, and pedagogically clear for an actuarial exam context.
-"""
-
-# ── Anthropic client ──────────────────────────────────────────────────────────
+# ── Gemini client ─────────────────────────────────────────────────────────────
 
 @st.cache_resource
-def get_client():
-    api_key = os.environ.get("ANTHROPIC_API_KEY") or st.secrets.get("ANTHROPIC_API_KEY", "")
+def get_gemini_client():
+    api_key = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
     if not api_key:
         return None
-    return anthropic.Anthropic(api_key=api_key)
-
-
-def call_tool(name: str, inputs: dict) -> dict:
-    fn = TOOL_FN_MAP.get(name)
-    if not fn:
-        return {"error": f"Unknown tool: {name}"}
-    try:
-        return fn(**inputs)
-    except Exception as e:
-        return {"error": str(e)}
+    return genai.Client(api_key=api_key)
 
 
 def run_agent(query: str, history: list) -> tuple[str, list]:
-    """Run the TVM agent with tool use. Returns (final_text, tool_calls_log)."""
-    client = get_client()
+    """Run the TVM agent with Gemini function calling. Returns (final_text, tool_calls_log)."""
+    client = get_gemini_client()
     if not client:
-        return "❌ ANTHROPIC_API_KEY not set.", []
+        return "❌ GEMINI_API_KEY not set.", []
 
-    messages = []
-    for h in history:
-        messages.append({"role": h["role"], "content": h["content"]})
-    messages.append({"role": "user", "content": query})
+    config = types.GenerateContentConfig(
+        tools=GEMINI_TOOLS,
+        system_instruction=SYSTEM_PROMPT,
+    )
+    chat = client.chats.create(model=MODEL, config=config)
+
+    # Replay history into chat context
+    for msg in history:
+        if msg["role"] == "user" and isinstance(msg["content"], str):
+            chat.send_message(msg["content"])
 
     tool_log = []
     max_iter = 10
+    response = chat.send_message(query)
 
     for _ in range(max_iter):
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=4096,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        )
-
-        # Collect assistant content
-        messages.append({"role": "assistant", "content": response.content})
-
-        if response.stop_reason == "end_turn":
-            text = "".join(b.text for b in response.content if hasattr(b, "text"))
-            return text, tool_log
-
-        if response.stop_reason == "tool_use":
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    inputs = dict(block.input)
-                    result = call_tool(block.name, inputs)
-                    tool_log.append({
-                        "tool": block.name,
-                        "inputs": inputs,
-                        "result": result,
-                    })
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": json.dumps(result),
-                    })
-            messages.append({"role": "user", "content": tool_results})
-        else:
+        parts = response.candidates[0].content.parts
+        fn_calls = [p.function_call for p in parts if p.function_call]
+        if not fn_calls:
             break
 
-    return "[Max iterations reached]", tool_log
+        result_parts = []
+        for fc in fn_calls:
+            name = fc.name
+            args = dict(fc.args)
+            fn = TOOL_FN_MAP.get(name)
+            result = fn(**args) if fn else {"error": f"Unknown tool: {name}"}
+            tool_log.append({"tool": name, "inputs": args, "result": result})
+            result_parts.append(
+                types.Part.from_function_response(name=name, response=result)
+            )
+        response = chat.send_message(result_parts)
+
+    text = response.text.strip() if response.text else "[No response]"
+    return text, tool_log
 
 
 # ── Timeline SVG ──────────────────────────────────────────────────────────────
@@ -705,9 +686,9 @@ def main():
     # ── Tab 1: Agent Chat ─────────────────────────────────────────────────────
     with tab_chat:
         # Check API key
-        client_ok = get_client() is not None
+        client_ok = get_gemini_client() is not None
         if not client_ok:
-            st.error("**ANTHROPIC_API_KEY not configured.** Add it to `.streamlit/secrets.toml` or as an environment variable.")
+            st.error("**GEMINI_API_KEY not configured.** Add it to Streamlit Secrets as: GEMINI_API_KEY = 'your-key'")
 
         # Chat history
         for i, msg in enumerate(st.session_state.messages):
